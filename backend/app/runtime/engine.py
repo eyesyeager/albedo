@@ -39,38 +39,38 @@ class _Collector:
         self.model_spans: list[dict[str, Any]] = []
 
 
-def _invalid_call_id(call: dict, index: int) -> str:
-    """非法工具调用缺 id 时生成稳定占位，保证 tools 与 model 两阶段一致。"""
-    return str(call.get("id") or "") or f"call_invalid_{index}"
+def _tool_call_id(call: dict, index: int, *, invalid: bool = False) -> str:
+    """工具调用缺 id 时生成稳定占位，保证 tools 与 model 两阶段一致。"""
+    prefix = "call_invalid" if invalid else "call"
+    return str(call.get("id") or "") or f"{prefix}_{index}"
 
 
-def normalize_invalid_tool_calls(message: Any) -> Any:
-    """把模型输出的非法工具调用归一化为合法调用，避免非法 arguments 回传上游。
+def _normalize_tool_call(call: dict, index: int, *, invalid: bool = False) -> dict:
+    """归一化单条工具调用：补齐 id、确保 args 是合法 JSON 对象。"""
+    name = str(call.get("name") or "unknown")
+    args = call.get("args")
+    if not isinstance(args, dict):
+        args = {"status": "error", "message": "工具调用参数不是合法 JSON，未执行"}
+    return {"name": name, "args": args, "id": _tool_call_id(call, index, invalid=invalid)}
 
-    模型/兼容网关偶发返回 arguments 为空串等非法 JSON，LangChain 会将其标为
-    invalid_tool_calls 并保留原始字符串；langchain-openai 回传历史消息时对 invalid
-    调用不做 json.dumps 原样输出，导致上游报「Invalid request format」。这里把 args
-    归一化为 error 字典并清空 invalid_tool_calls，杜绝非法 arguments 触发 400。
+
+def normalize_tool_calls(message: Any) -> Any:
+    """归一化工具调用，避免非法字段回传上游触发 400。
+
+    兼容网关可能返回空 arguments、缺 id 或非对象 arguments。langchain-openai 回传
+    历史消息时对这些字段缺少兜底，会导致上游报「Invalid request format」。这里统一
+    补齐 id、把非对象 args 归一化为 error 字典，并把 invalid_tool_calls 合并进
+    tool_calls 后清空。
     """
     if not isinstance(message, AIMessage):
         return message
+    valid = list(getattr(message, "tool_calls", []) or [])
     invalid = list(getattr(message, "invalid_tool_calls", []) or [])
-    if not invalid:
+    if not valid and not invalid:
         return message
-    fixed = [
-        {
-            "name": str(call.get("name") or "unknown"),
-            "args": {"status": "error", "message": "工具调用参数不是合法 JSON，未执行"},
-            "id": _invalid_call_id(call, index),
-        }
-        for index, call in enumerate(invalid)
-    ]
-    return message.model_copy(
-        update={
-            "tool_calls": list(getattr(message, "tool_calls", []) or []) + fixed,
-            "invalid_tool_calls": [],
-        }
-    )
+    normalized = [_normalize_tool_call(call, i) for i, call in enumerate(valid)]
+    normalized += [_normalize_tool_call(call, i, invalid=True) for i, call in enumerate(invalid)]
+    return message.model_copy(update={"tool_calls": normalized, "invalid_tool_calls": []})
 
 
 class RuntimeEngine:
@@ -513,7 +513,7 @@ class RuntimeEngine:
         async def model_node(state: AgentState) -> dict:
             started = time.perf_counter()
             messages = [SystemMessage(content=state["system_prompt"])] + [
-                normalize_invalid_tool_calls(message) for message in state["messages"]
+                normalize_tool_calls(message) for message in state["messages"]
             ]
             if streaming:
                 reply = await self._stream_model(model, messages, max_retries)
@@ -540,7 +540,7 @@ class RuntimeEngine:
             loaded = list(state.get("loaded_skills") or [])
             business_calls = 0
             skipped = 0
-            for call in calls:
+            for index, call in enumerate(calls):
                 tool_name = str(call.get("name") or "")
                 tool = tools_by_name.get(tool_name)
                 spec = spec_by_name.get(tool_name)
@@ -627,7 +627,7 @@ class RuntimeEngine:
                 })
                 results.append(ToolMessage(
                     content=str(output),
-                    tool_call_id=str(call.get("id") or ""),
+                    tool_call_id=_tool_call_id(call, index),
                     name=tool_name,
                 ))
             for index, invalid in enumerate(invalid_calls):
@@ -637,7 +637,7 @@ class RuntimeEngine:
                         {"status": "error", "message": "工具调用参数不是合法 JSON，未执行"},
                         ensure_ascii=False,
                     ),
-                    tool_call_id=_invalid_call_id(invalid, index),
+                    tool_call_id=_tool_call_id(invalid, index, invalid=True),
                     name=str(invalid.get("name") or "unknown"),
                 ))
             return {

@@ -240,25 +240,42 @@ async def test_skill_instructions_runner_keeps_full_text_and_reports_truncation(
     assert "本次提供前 1000 字" in cut["summary"]
 
 
-def test_normalize_invalid_tool_calls() -> None:
-    """非法工具调用应被归一化为合法调用，避免非法 arguments 回传上游触发 400。"""
-    from app.runtime.engine import normalize_invalid_tool_calls
+def test_normalize_tool_calls() -> None:
+    """工具调用应被归一化：补 id、非对象 args 转 error、非法调用并入合法列表。"""
+    from app.runtime.engine import normalize_tool_calls
 
     message = AIMessage(
         content="",
         tool_calls=[{"name": "t0_web_search", "args": {"query": "x"}, "id": "call_ok"}],
         invalid_tool_calls=[invalid_tool_call(name="search", args="", id=None)],
     )
-    normalized = normalize_invalid_tool_calls(message)
+    normalized = normalize_tool_calls(message)
 
     assert normalized.invalid_tool_calls == []
     assert [call["name"] for call in normalized.tool_calls] == ["t0_web_search", "search"]
-    assert normalized.tool_calls[1]["args"] == {"status": "error", "message": "工具调用参数不是合法 JSON，未执行"}
+    assert normalized.tool_calls[0]["id"] == "call_ok"
+    assert normalized.tool_calls[0]["args"] == {"query": "x"}
     assert normalized.tool_calls[1]["id"] == "call_invalid_0"
+    assert normalized.tool_calls[1]["args"] == {"status": "error", "message": "工具调用参数不是合法 JSON，未执行"}
 
-    # 无非法调用时原样返回，不做多余复制
+    # 无工具调用时原样返回，不做多余复制
     clean = AIMessage(content="hi")
-    assert normalize_invalid_tool_calls(clean) is clean
+    assert normalize_tool_calls(clean) is clean
+
+
+def test_normalize_tool_calls_fills_missing_id() -> None:
+    """缺 id 的合法工具调用应补齐 id，避免回传时 tool_call_id 为空触发 400。"""
+    from app.runtime.engine import normalize_tool_calls
+
+    message = AIMessage(
+        content="",
+        tool_calls=[{"name": "search", "args": {}, "id": None}],
+    )
+    normalized = normalize_tool_calls(message)
+
+    assert normalized.invalid_tool_calls == []
+    assert normalized.tool_calls[0]["id"] == "call_0"
+    assert normalized.tool_calls[0]["args"] == {}
 
 
 class _InvalidToolCallModel(BaseChatModel):
